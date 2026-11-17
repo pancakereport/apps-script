@@ -1,4 +1,10 @@
 /**
+ * Slide title tools, plus the "Slide Tools" menu for a single deck.
+ * Bind to a Slides deck (Extensions > Apps Script) together with shared.js and alt-text.js.
+ * (For many decks with a review step, use title-review.js in the review spreadsheet instead.)
+ */
+
+/**
  * Scans the presentation for duplicate slide titles,
  * appends " - Part 1", " - Part 2", etc., and dynamically
  * scales font sizes down to prevent text from being cut off.
@@ -89,22 +95,8 @@ function fixDuplicateSlideTitles() {
  */
 function disambiguateDuplicateTitlesWithGemini() {
   const ui = SlidesApp.getUi();
-  
-  // Retrieve API Key
-  let apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
-  if (!apiKey) {
-    const response = ui.prompt(
-      'Gemini API Key Required',
-      'Please enter your Gemini / GCP API Key (or save it in Project Settings > Script Properties as GEMINI_API_KEY):',
-      ui.ButtonSet.OK_CANCEL
-    );
-    if (response.getSelectedButton() !== ui.Button.OK) return;
-    apiKey = response.getResponseText().trim();
-    if (!apiKey) {
-      ui.alert('Error', 'API Key is required to run this function.', ui.ButtonSet.OK);
-      return;
-    }
-  }
+  const apiKey = getGeminiApiKey(ui);
+  if (!apiKey) return;
 
   const presentation = SlidesApp.getActivePresentation();
   const slides = presentation.getSlides();
@@ -177,187 +169,6 @@ function disambiguateDuplicateTitlesWithGemini() {
 }
 
 /**
- * Safely flattens all page elements on a slide, recursively unwrapping grouped elements.
- */
-function getAllPageElements(container) {
-  let elements = [];
-  const children = container.getPageElements ? container.getPageElements() : container.getChildren();
-
-  children.forEach((el) => {
-    if (el.getPageElementType() === SlidesApp.PageElementType.GROUP) {
-      elements = elements.concat(getAllPageElements(el.asGroup()));
-    } else {
-      elements.push(el);
-    }
-  });
-
-  return elements;
-}
-
-/**
- * Safely locates the primary title shape of a slide without type exceptions.
- */
-function getTitleShape(slide) {
-  const elements = getAllPageElements(slide);
-  for (const el of elements) {
-    if (el.getPageElementType() === SlidesApp.PageElementType.SHAPE) {
-      const shape = el.asShape();
-      const type = shape.getPlaceholderType();
-      if (type === SlidesApp.PlaceholderType.TITLE || type === SlidesApp.PlaceholderType.CENTERED_TITLE) {
-        return shape;
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Extracts slide text AND encodes embedded images as base64 parts with correct REST fields.
- */
-function extractSlideParts(slide) {
-  const parts = [];
-  const elements = getAllPageElements(slide);
-
-  // 1. Gather text content (shapes, tables, notes)
-  const textParts = [];
-
-  elements.forEach((el) => {
-    const type = el.getPageElementType();
-
-    if (type === SlidesApp.PageElementType.SHAPE) {
-      const shape = el.asShape();
-      if (shape.getText()) {
-        const txt = shape.getText().asString().trim();
-        if (txt) textParts.push(txt);
-      }
-    } else if (type === SlidesApp.PageElementType.TABLE) {
-      const table = el.asTable();
-      for (let r = 0; r < table.getNumRows(); r++) {
-        for (let c = 0; c < table.getNumColumns(); c++) {
-          const txt = table.getCell(r, c).getText().asString().trim();
-          if (txt) textParts.push(txt);
-        }
-      }
-    }
-  });
-
-  try {
-    const notes = slide.getNotesPage().getSpeakerNotes().getText().asString().trim();
-    if (notes) textParts.push(`[Speaker Notes: ${notes}]`);
-  } catch (e) {}
-
-  if (textParts.length > 0) {
-    parts.push({ text: `Slide Text:\n${textParts.join('\n')}` });
-  }
-
-  // 2. Gather slide images with correct REST field names (inline_data and mime_type)
-  let imgIdx = 1;
-  elements.forEach((el) => {
-    if (el.getPageElementType() === SlidesApp.PageElementType.IMAGE) {
-      try {
-        const img = el.asImage();
-        const blob = img.getBlob();
-        let mimeType = blob.getContentType();
-
-        if (!mimeType || !mimeType.startsWith('image/')) {
-          mimeType = 'image/png';
-        }
-
-        const base64Data = Utilities.base64Encode(blob.getBytes());
-
-        // Cap per-image base64 size (~2.5MB) to keep payload within UrlFetch limits
-        if (base64Data.length < 2.5 * 1024 * 1024) {
-          parts.push({ text: `[Slide Image ${imgIdx}:]` });
-          parts.push({
-            inline_data: {
-              mime_type: mimeType,
-              data: base64Data
-            }
-          });
-          imgIdx++;
-        }
-      } catch (e) {
-        Logger.log(`Failed to process slide image: ${e.message}`);
-      }
-    }
-  });
-
-  return parts;
-}
-
-/**
- * Sends multimodal payload to Gemini 3.8 Flash.
- */
-function generateUniqueTitlesWithGemini(originalTitle, group, apiKey) {
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey}`;
-
-  const promptText = `You are a professional presentation editor.
-The following ${group.length} slides currently share the exact same title: "${originalTitle}".
-
-Analyze the provided slide images, diagrams, charts, and text content for each slide. 
-Identify what visual content, subtopic, or focus sets each slide apart.
-Generate ${group.length} unique, concise, descriptive titles (6-9 words max) that differentiate each slide based on its visual or text focus.
-
-Return ONLY a valid JSON object formatted as:
-{
-  "titles": ["Title for Slide 1", "Title for Slide 2"]
-}`;
-
-  const contentsParts = [{ text: promptText }];
-
-  group.forEach((item, idx) => {
-    contentsParts.push({ text: `\n=== SLIDE ${idx + 1} ===` });
-    const slideParts = extractSlideParts(item.slide);
-    if (slideParts.length === 0) {
-      contentsParts.push({ text: `(No text or images found on this slide)` });
-    } else {
-      contentsParts.push(...slideParts);
-    }
-  });
-
-  const payload = {
-    contents: [{ parts: contentsParts }],
-    generationConfig: {
-      temperature: 0.2,
-      responseMimeType: "application/json"
-    }
-  };
-
-  const options = {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(payload),
-    muteHttpExceptions: true
-  };
-
-  const response = UrlFetchApp.fetch(endpoint, options);
-  const responseCode = response.getResponseCode();
-  const responseText = response.getContentText();
-
-  if (responseCode !== 200) {
-    throw new Error(`HTTP ${responseCode}: ${responseText}`);
-  }
-
-  const json = JSON.parse(responseText);
-
-  if (json.error) {
-    throw new Error(`Gemini API Error: ${json.error.message || JSON.stringify(json.error)}`);
-  }
-
-  if (json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts[0].text) {
-    const rawText = json.candidates[0].content.parts[0].text;
-    const parsed = JSON.parse(rawText);
-    if (Array.isArray(parsed.titles) && parsed.titles.length === group.length) {
-      return parsed.titles;
-    } else {
-      throw new Error(`Gemini returned an invalid title count. Expected ${group.length}, got: ${rawText}`);
-    }
-  }
-
-  throw new Error(`Unexpected Gemini response format: ${responseText}`);
-}
-
-/**
  * Adds custom menu items to Google Slides menu bar.
  */
 function onOpen() {
@@ -365,5 +176,8 @@ function onOpen() {
   ui.createMenu('Slide Tools')
     .addItem('Fix Duplicate Titles (Part 1, 2...)', 'fixDuplicateSlideTitles')
     .addItem('Smart Rename Duplicates (Gemini AI)', 'disambiguateDuplicateTitlesWithGemini')
+    .addSeparator()
+    .addItem('Generate Missing Alt Text (Gemini AI)', 'generateAltTextWithGemini')
+    .addItem('Regenerate All Alt Text (Gemini AI)', 'regenerateAllAltTextWithGemini')
     .addToUi();
 }
